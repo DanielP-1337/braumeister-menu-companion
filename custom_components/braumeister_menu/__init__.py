@@ -1,6 +1,8 @@
 """Server-side adapter for the local Braumeister Bridge menu API."""
 
 import asyncio
+from collections import OrderedDict
+from dataclasses import dataclass
 
 import voluptuous as vol
 from aiohttp import ClientError, ClientTimeout
@@ -71,9 +73,192 @@ ACTUATOR_FLAGS = {
     "heater_off": {"pH", "PH", "Pi", "pi"},
 }
 CONFIG_SCHEMA = vol.Schema(
-    {vol.Required(DOMAIN): {vol.Required("device_id"): cv.string}},
+    {
+        vol.Required(DOMAIN): {
+            vol.Required("device_id"): cv.string,
+            vol.Optional("switchbot_automation_id"): cv.string,
+        }
+    },
     extra=vol.ALLOW_EXTRA,
 )
+
+SWITCHBOT_INPUT_NAMES = (
+    "SwitchBot_4960",
+    "SwitchBot_4960 Keyboard",
+    "SwitchBot_4960 Consumer Control",
+)
+SWITCHBOT_KEY_ACTIONS = {
+    158: ("close_manual", "cancel_temperature", "cancel_recipe_selection"),
+    108: ("temperature_down", "recipe_down"),
+    103: ("temperature_up", "recipe_up"),
+    353: (
+        "open_recipe_selection", "open_temperature_editor", "confirm_temperature",
+        "select_recipe", "confirm_water_filled",
+    ),
+}
+GUIDED_SERVICE = "guided_program_key"
+REMOTE_MODE = "input_select.fernbedienung_modus"
+# Only the four display/navigation keys have a meaning in the guided program.
+GUIDED_KEYS = {
+    103: ("start_delay_up",),
+    108: ("start_delay_down",),
+    158: ("cancel_water_prompt", "cancel_start_delay", "request_program_pause", "abort_program"),
+    353: (
+        "confirm_water_filled", "confirm_start_delay", "start_now", "resume_program",
+        "acknowledge_mash_temperature", "open_malt_confirmation", "confirm_malt_added",
+        "acknowledge_rest_end", "confirm_malt_pipe_removed", "start_boil", "confirm_lid_removed",
+        "acknowledge_hop_addition", "acknowledge_brew_complete", "confirm_whirlpool", "finish_brewing",
+    ),
+}
+CONFIRM_TWICE = {
+    "confirm_start_delay", "start_now", "resume_program", "abort_program", "confirm_malt_added",
+    "confirm_malt_pipe_removed", "start_boil", "confirm_lid_removed",
+}
+MIN_CONFIRM_INTERVAL = 0.4
+MAX_CONFIRM_INTERVAL = 8.0
+KEY_PRESS_LIFETIME = 5.0
+MAX_PENDING_KEY_PRESSES = 32
+
+
+@dataclass(slots=True)
+class _KeyPress:
+    code: int
+    serial: int
+    time: float
+    run_context: object | None = None
+
+
+def _display(state):
+    if state is None or state.state in ("unknown", "unavailable"):
+        return None
+    return f"{state.attributes.get('display_state_code')}:{state.attributes.get('display_editor_flags')}"
+
+
+@dataclass(slots=True)
+class _PendingConfirmation:
+    action: str
+    sensor: str
+    display: str
+    press: _KeyPress
+
+
+class _RemoteConfirmations:
+    """An extra tablet confirmation is a second physical press on the same display."""
+
+    def __init__(self):
+        self.serial = 0
+        self.pending: _PendingConfirmation | None = None
+
+    def note_press(self, code):
+        self.serial += 1
+        if self.pending and self.pending.press.code != code:
+            self.pending = None
+
+    def accept(self, press, action, sensor, display):
+        previous = self.pending
+        self.pending = None
+        if action not in CONFIRM_TWICE:
+            return True
+        if (previous and (previous.action, previous.sensor, previous.display) == (action, sensor, display)
+                and previous.press.code == press.code and previous.press.serial + 1 == press.serial
+                and MIN_CONFIRM_INTERVAL <= press.time - previous.press.time <= MAX_CONFIRM_INTERVAL):
+            return True
+        self.pending = _PendingConfirmation(action, sensor, display, press)
+        return False
+
+
+def _program_rule(action, screen, indicator):
+    if screen == "3010" and indicator == "0D0" and action in ("confirm_lid_removed", "request_program_pause"):
+        return ({"qH"}, "0D0")
+    return PROGRAM_RULES[action].get(screen)
+
+
+def _guided_action(code, screen, indicator):
+    matches = [
+        action for action in GUIDED_KEYS.get(code, ())
+        if (rule := _program_rule(action, screen, indicator)) and rule[1] == indicator
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _setup_switchbot_navigation(hass, automation_id, confirmations):
+    """Consume one matching menu action from the configured keyboard-triggered run."""
+    from homeassistant.core import EventOrigin, callback
+    from homeassistant.helpers import entity_registry
+
+    registry = entity_registry.async_get(hass)
+    loop = asyncio.get_running_loop()
+    presses: OrderedDict[str, _KeyPress] = OrderedDict()
+
+    @callback
+    def remember_key(event):
+        # keyboard_remote emits a new local event for each evdev key press.
+        context = event.context
+        code = event.data.get("key_code")
+        if (
+            event.origin is not EventOrigin.local
+            or context.user_id is not None
+            or context.parent_id is not None
+            or context.origin_event is not event
+            or event.data.get("device_name") not in SWITCHBOT_INPUT_NAMES
+            or event.data.get("type") != "key_down"
+            or not isinstance(code, int)
+        ):
+            return
+        confirmations.note_press(code)  # Mode, power and unrelated keys also interrupt confirmation.
+        if code not in SWITCHBOT_KEY_ACTIONS:
+            return
+        if len(presses) >= MAX_PENDING_KEY_PRESSES:
+            presses.popitem(last=False)
+        presses[context.id] = _KeyPress(code, confirmations.serial, loop.time())
+
+    @callback
+    def bind_run(event):
+        # HA gives each run its own Context, with the triggering event as its parent.
+        context = event.context
+        press = presses.get(context.parent_id)
+        if (
+            press is None
+            or press.run_context is not None
+            or event.origin is not EventOrigin.local
+            or context.user_id is not None
+            or context.origin_event is not event
+        ):
+            return
+        entity_id = registry.async_get_entity_id("automation", "automation", automation_id)
+        if entity_id is not None and event.data.get("entity_id") == entity_id:
+            press.run_context = context
+
+    def consume(call):
+        context = call.context
+        press = presses.get(context.parent_id)
+        if press is None or press.run_context is not context:
+            raise HomeAssistantError("Menu navigation requires a SwitchBot_4960 key press in the configured automation")
+        # Consume before the first await, including on a refused or interrupted action.
+        del presses[context.parent_id]
+        if loop.time() - press.time >= KEY_PRESS_LIFETIME:
+            raise HomeAssistantError("The SwitchBot key press expired")
+        if call.service != GUIDED_SERVICE and call.data["action"] not in SWITCHBOT_KEY_ACTIONS[press.code]:
+            raise HomeAssistantError("This SwitchBot key does not allow the requested menu action")
+        if not hass.states.is_state(REMOTE_MODE, "Braumeister"):
+            raise HomeAssistantError("The SwitchBot remote must be in Braumeister mode")
+        return press
+
+    @callback
+    def display_changed(event):
+        pending = confirmations.pending
+        if pending is None:
+            return
+        entity = event.data.get("entity_id")
+        new = event.data.get("new_state")
+        if ((entity == pending.sensor and _display(new) != pending.display)
+                or (entity == REMOTE_MODE and (new is None or new.state != "Braumeister"))):
+            confirmations.pending = None
+
+    hass.bus.async_listen("keyboard_remote_command_received", remember_key)
+    hass.bus.async_listen("automation_triggered", bind_run)
+    hass.bus.async_listen("state_changed", display_changed)
+    return consume
 
 
 async def async_setup(hass, config):
@@ -81,6 +266,10 @@ async def async_setup(hass, config):
     device_id = config[DOMAIN]["device_id"]
     session = async_get_clientsession(hass)
     lock = asyncio.Lock()
+    consume_switchbot_key = None
+    confirmations = _RemoteConfirmations()
+    if automation_id := config[DOMAIN].get("switchbot_automation_id"):
+        consume_switchbot_key = _setup_switchbot_navigation(hass, automation_id, confirmations)
 
     async def request(method, path, **kwargs):
         async with session.request(
@@ -92,10 +281,27 @@ async def async_setup(hass, config):
             return await response.json()
 
     async def navigate(call):
-        user = await hass.auth.async_get_user(call.context.user_id) if call.context.user_id else None
-        if user is None or not user.is_admin:
-            raise HomeAssistantError("An administrator must initiate menu navigation")
-        action = call.data["action"]
+        action = call.data.get("action")
+        guided = consume_switchbot_key is not None and call.service == GUIDED_SERVICE
+        if guided:
+            press = consume_switchbot_key(call)
+            sensor = call.data["step_sensor"]
+            expected = call.data["expected_display"]
+        elif (
+            consume_switchbot_key is not None
+            and call.context.user_id is None
+            and (
+                call.service == "navigate"
+                or (call.service == "program_control" and action == "confirm_water_filled")
+            )
+        ):
+            consume_switchbot_key(call)
+        else:
+            user = await hass.auth.async_get_user(call.context.user_id) if call.context.user_id else None
+            if user is None or not user.is_admin:
+                raise HomeAssistantError("An administrator must initiate menu navigation")
+        if not guided:
+            confirmations.pending = None
         if lock.locked():
             raise HomeAssistantError("A menu action is already pending")
         async with lock:
@@ -109,17 +315,25 @@ async def async_setup(hass, config):
                 parts = device.get("bm_stat", "").split(";", 4)
                 fields = parts[3].split("X") if len(parts) >= 4 else []
                 age = status["now"] - device.get("bm_stat_received", 0)
+                if not 0 <= age < 5:
+                    raise HomeAssistantError("The bridge has no fresh device status (less than 5 seconds old)")
+                if guided:
+                    if (len(fields) < 16 or f"{fields[3]}:{fields[15]}" != expected
+                            or _display(hass.states.get(sensor)) != expected
+                            or not hass.states.is_state(REMOTE_MODE, "Braumeister")
+                            or confirmations.serial != press.serial
+                            or asyncio.get_running_loop().time() - press.time >= KEY_PRESS_LIFETIME):
+                        confirmations.pending = None
+                        return {"result": "state_changed"}
+                    action = _guided_action(press.code, fields[3], fields[15])
+                    if action is None:
+                        confirmations.pending = None
+                        return {"result": "unmapped"}
                 actuator = action in ACTUATOR_FLAGS
                 program = action in PROGRAM_RULES
                 screen = fields[3] if program and len(fields) >= 16 else "4006" if actuator else SCREENS.get(action)
-                program_rule = PROGRAM_RULES[action].get(screen) if program else None
-                if action == "confirm_lid_removed" and screen == "3010" and len(fields) >= 16 and fields[15] == "0D0":
-                    program_rule = ({"qH"}, "0D0")
-                if action == "request_program_pause" and screen == "3010" and len(fields) >= 16 and fields[15] == "0D0":
-                    program_rule = ({"qH"}, "0D0")
+                program_rule = _program_rule(action, screen, fields[15]) if program and len(fields) >= 16 else None
                 flags = program_rule[0] if program_rule else ACTUATOR_FLAGS[action] if actuator else {"ph"}
-                if not 0 <= age < 5:
-                    raise HomeAssistantError("The bridge has no fresh device status (less than 5 seconds old)")
                 if len(fields) < 15 or fields[3] != screen:
                     raise HomeAssistantError("The device is not on the screen required for this action")
                 context = f"action={action}, screen={fields[3]}, actuators={fields[14]}, indicator={fields[15] if len(fields) > 15 else 'missing'}"
@@ -131,6 +345,8 @@ async def async_setup(hass, config):
                     raise HomeAssistantError("Recipe selection must not be interrupted")
                 if (actuator or program) and device.get("last_response_source") not in ("cloud", "local_control", "local"):
                     raise HomeAssistantError("The bridge has no recent acknowledged device response")
+                if guided and not confirmations.accept(press, action, sensor, expected):
+                    return {"result": "confirmation_required", "action": action}
 
                 actual_id = device["device_id"]
                 queued = await request("POST", "control", json={"device_id": actual_id, "action": action})
@@ -144,6 +360,8 @@ async def async_setup(hass, config):
                         break
                     if outcome.get("result") in ("confirmed", "expired", "unconfirmed", "state_changed"):
                         result = {"result": outcome["result"]}
+                        if guided:
+                            result["action"] = action
                         if result["result"] == "confirmed" and action in (
                             "open_recipe_selection", "recipe_down", "recipe_up",
                         ):
@@ -193,6 +411,15 @@ async def async_setup(hass, config):
         schema=vol.Schema({vol.Required("action"): vol.In(PROGRAM_RULES)}),
         supports_response=SupportsResponse.ONLY,
     )
+    if consume_switchbot_key is not None:
+        hass.services.async_register(
+            DOMAIN, GUIDED_SERVICE, navigate,
+            schema=vol.Schema({
+                vol.Required("step_sensor"): vol.Match(r"^sensor\.[a-z0-9_]+$"),
+                vol.Required("expected_display"): vol.Match(r"^[23][0-9]{3}:[0-9A-Z]{3}$"),
+            }),
+            supports_response=SupportsResponse.ONLY,
+        )
     return True
 
 

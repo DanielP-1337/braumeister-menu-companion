@@ -55,6 +55,22 @@ program_control:
             - confirm_malt_added
             - cancel_water_prompt
             - cancel_start_delay
+guided_program_key:
+  name: Operate the current guided brewing step
+  description: Interpret a fresh navigation key from the configured SwitchBot automation using the current Braumeister display.
+  fields:
+    step_sensor:
+      name: Current step sensor
+      required: true
+      selector:
+        entity:
+          domain: sensor
+    expected_display:
+      name: Display at the key press
+      description: Screen code and raw editor flags as reported by the step sensor, for example 2960:000.
+      required: true
+      selector:
+        text: {}
 set_actuator:
   name: Set a manual Braumeister actuator
   description: Request one pump or heater action and wait for the bridge result.

@@ -42,6 +42,12 @@ The dashboard control path was tested end to end on a Braumeister 20L Plus. Menu
 
 Testing Home Assistant and the Bridge with internet access blocked is still pending. The tested Bridge control path delivers a local key only after a matching poll receives the expected MySpeidel acknowledgment. A fully offline LAN with Home Assistant, the Bridge, and the Braumeister is a potential target. See the upstream discussion in [Bridge PR #20](https://github.com/omphteliba/ha-speidel-braumeister/pull/20).
 
+## SwitchBot guided brewing
+
+To enable physical key presses from a SwitchBot remote, add `switchbot_automation_id: "YOUR_AUTOMATION_ID"` to your existing `braumeister_menu` configuration. Use the automation's `id` from `automations.yaml`. Check the configuration and restart Home Assistant Core.
+
+This binding accepts `SwitchBot_4960` keyboard events when `input_select.fernbedienung_modus` is set to `Braumeister`. The matching automation can call `braumeister_menu.guided_program_key` with the step sensor and its current display code and indicator. The Companion checks the physical key and fresh Bridge status before selecting a program action. Resume, final abort and boil start require two separate presses on the same display. The Bridge enforces its existing program-control and heating settings.
+
 ## Live test coverage for locales and units
 
 Live testing with MySpeidel and a physical Braumeister has so far used a German MySpeidel account, Celsius (°C), Plato (°P), and German date and time formats.
