@@ -1,6 +1,6 @@
 # Braumeister Local Menu
 
-[Companion v0.1.0-beta.26](release-v0.1.0-beta.26.md) adds optional [CrowPanel controls](#crowpanel-controls) for one Braumeister 20L Plus. Existing dashboard and [SwitchBot](#switchbot-guided-brewing) installations can keep their configuration. The [release notes for beta 25](release-v0.1.0-beta.25.md) describe the compatible Bridge and SwitchBot blueprint.
+**[v1.0.0](release-v1.0.0.md) is the first stable release.** It uses the same control code as `v0.1.0-beta.26`. Existing dashboard, [CrowPanel](#crowpanel-controls), and [SwitchBot](#switchbot-guided-brewing) installations can keep their configuration. See the [1.x compatibility policy](#home-assistant-interface) and the [Bridge and SwitchBot requirements](release-v0.1.0-beta.25.md).
 
 **Disclaimer:** This project is an independent open-source development and is not affiliated with, funded by, or endorsed by Speidel Tank- und Behälterbau GmbH or any of its affiliates. "Braumeister" and "MySpeidel" are trademarks of their respective owners.
 
@@ -8,7 +8,11 @@ This Home Assistant integration connects the [Braumeister Display Card](https://
 
 ## Install the Companion
 
-1. In HACS, open **Custom repositories**, add this repository as an **Integration**, and select **v0.1.0-beta.26**. For an existing CrowPanel setup, follow the [upgrade instructions](#upgrade-an-already-paired-panel).
+Already running beta 26? In **Settings → Updates**, open **Braumeister Local Menu**, verify that the target is **v1.0.0**, and update just this integration. Check the configuration under **Settings → Tools → YAML**, then restart Home Assistant Core. If the Marketplace still shows a commit ID, open the repository menu and select **Refresh information**. An existing CrowPanel can keep its firmware and pairing key.
+
+For a new installation, follow these steps.
+
+1. In Home Assistant 2026.11 or later, open **Settings → Marketplace → Add from link**. Enter `https://github.com/DanielP-1337/braumeister-menu-companion`, select **Integration** if prompted, and install [v1.0.0](https://github.com/DanielP-1337/braumeister-menu-companion/releases/tag/v1.0.0). See the [Marketplace guide](https://www.home-assistant.io/integrations/marketplace/#custom-repositories) for GitHub setup. On older installations with HACS, use **Custom repositories** to add the same URL as an integration.
 2. With the Bridge running and the Braumeister online, open the Home Assistant Terminal or connect to Home Assistant over SSH. Run the command in that shell, where `127.0.0.1` can reach the Bridge.
 
    ```sh
@@ -24,7 +28,7 @@ This Home Assistant integration connects the [Braumeister Display Card](https://
      device_id: "YOUR_BRIDGE_DEVICE_ID"
    ```
 
-4. Check the configuration and restart Home Assistant Core. Under **Developer tools → Actions**, search for `braumeister_menu.navigate` to verify that the integration loaded.
+4. Check the configuration and restart Home Assistant Core. Under **Settings → Tools → Actions**, search for `braumeister_menu.navigate` to verify that the integration loaded.
 5. Set `menu_control: true` in the card YAML and enable `control_enabled` in the Bridge for testing.
 6. As an HA administrator, open Settings on the dashboard and verify the screen on the device. Use Cancel to return to the main menu.
 
@@ -33,6 +37,25 @@ The integration calls the Bridge on `127.0.0.1:8642` from HA Core and waits for 
 The dashboard control path was tested end to end on a Braumeister 20L Plus. Menu navigation also worked while the browser was signed out of MySpeidel.
 
 Testing Home Assistant and the Bridge with internet access blocked is still pending. The tested Bridge control path delivers a local key only after a matching poll receives the expected MySpeidel acknowledgment. A fully offline LAN with Home Assistant, the Bridge, and the Braumeister is a potential target. See the upstream discussion in [Bridge PR #20](https://github.com/omphteliba/ha-speidel-braumeister/pull/20).
+
+## Home Assistant interface
+
+The 1.x series maintains compatibility with the configuration keys, action inputs, response fields, and update event documented here. Incompatible changes require a new major version. The Bridge and controller firmware determine which operations are available on a given screen.
+
+The `braumeister_menu` YAML block requires one Bridge `device_id`. The optional `switchbot_automation_id` and `crowpanel_key` settings enable their respective actions. All six actions return response data. The [action definitions](custom_components/braumeister_menu/services.yaml) list the supported command names.
+
+| Action | Required input | Purpose |
+| --- | --- | --- |
+| `braumeister_menu.navigate` | `action` | Navigate the menu or change a selection. |
+| `braumeister_menu.get_recipe_picker` | None | Read the highlighted recipe and available slots. |
+| `braumeister_menu.set_actuator` | `action` | Request a manual pump or heater change. |
+| `braumeister_menu.program_control` | `action` | Request a supported program transition. |
+| `braumeister_menu.guided_program_key` | `step_sensor`, `expected_display` | Interpret a physical key from the configured SwitchBot automation. |
+| `braumeister_menu.crowpanel_key` | `packet` | Verify a signed German or US English panel request. |
+
+Control responses include `result`. Only `confirmed` indicates that the Bridge confirmed the command. An `unconfirmed` response can mean a reply was lost. Check the physical controller before retrying. Each confirmed action emits `braumeister_menu_updated` with `device_id`. The read-only recipe action returns `picker` with `slot` and `recipes`, or a null value when no current selection is available.
+
+A panel query can return `ready` with `view`, `mask`, `captions`, and `label`. A `confirm` response supplies a single-use `view` token, `title`, and `hint` for the follow-up prompt. A SwitchBot response of `confirmation_required` identifies the pending `action`. Neither response sends a control command.
 
 ## CrowPanel controls
 
@@ -43,9 +66,9 @@ The [CrowPanel ESPHome dashboard](https://github.com/DanielP-1337/crowpanel-home
 ### Upgrade an already paired panel
 
 1. Back up your HA configuration and the current `custom_components/braumeister_menu/` folder. Keep your existing `device_id`, `switchbot_automation_id` (if present), `crowpanel_key` include, and private key file. The key stays outside the integration folder.
-2. In HACS, download **Braumeister Local Menu** [v0.1.0-beta.26](https://github.com/DanielP-1337/braumeister-menu-companion/releases/tag/v0.1.0-beta.26). Enable [pre-release updates](https://www.hacs.xyz/docs/use/entities/switch/) for this repository to track future betas. The older `main` branch and stock beta 25 lack the panel service.
-3. For a manual installation, use the complete `custom_components/braumeister_menu/` directory from the same release instead of the HACS download. Keep a single copy. This release replaces the adapter previously bundled with the CrowPanel project.
-4. Check the HA configuration and restart **Home Assistant Core**. Verify that `braumeister_menu.crowpanel_key` appears under **Developer tools → Actions**. An already paired panel keeps its existing firmware and key.
+2. In **Settings → Marketplace**, open **Braumeister Local Menu** and choose [v1.0.0](https://github.com/DanielP-1337/braumeister-menu-companion/releases/tag/v1.0.0). This stable release works with the default update settings.
+3. For a manual installation, use the complete `custom_components/braumeister_menu/` directory from the same release. Keep a single copy. This release replaces the adapter previously bundled with the CrowPanel project.
+4. Check the HA configuration and restart **Home Assistant Core**. Verify that `braumeister_menu.crowpanel_key` appears under **Settings → Tools → Actions**. An already paired panel keeps its existing firmware and key.
 
 ### Pair a new panel
 
