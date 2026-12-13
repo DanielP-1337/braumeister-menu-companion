@@ -88,3 +88,13 @@ set_actuator:
 get_recipe_picker:
   name: Read recipe selection
   description: Reads the existing Bridge status and recipe list without sending a device command.
+
+crowpanel_key:
+  name: Paired CrowPanel softkey
+  description: Check one signed display request and apply the current softkey rules.
+  fields:
+    packet:
+      name: Signed request
+      required: true
+      selector:
+        text:

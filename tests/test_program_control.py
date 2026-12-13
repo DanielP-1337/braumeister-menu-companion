@@ -1,83 +1,9 @@
-"""HA adapter contract using real voluptuous schemas and synthetic HTTP replies."""
-
-from pathlib import Path
-from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, patch
+"""Check program and recipe services against a simulated HTTP bridge."""
 
 import pytest
 import voluptuous as vol
 
-
-DEVICE = "TEST"
-
-
-def status(screen, flags, indicator, age=0.5, source="cloud"):
-    fields = ["0", "12:00", "C", screen, "420", "42", "0", "0", "4", "0", "0", "0", "0", "000", flags, indicator]
-    return {"now": 100, "devices": [{"device_id": DEVICE, "bm_stat_received": 100-age,
-            "last_response_source": source, "bm_stat": "FW;TEST;1;" + "X".join(fields)}]}
-
-
-async def adapter(snapshot, admin=True):
-    calls, handlers = [], {}
-    events = []
-    queued_action = [None]
-
-    class HAError(Exception):
-        pass
-
-    class Response:
-        status = 200
-
-        def __init__(self, result):
-            self.result = result
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            pass
-
-        async def json(self):
-            return self.result
-
-    class Session:
-        def request(self, method, url, **kwargs):
-            calls.append((method, url, kwargs))
-            if method == "POST":
-                queued_action[0] = kwargs["json"]["action"]
-                return Response({"result": "queued"})
-            if url.endswith("status"):
-                return Response(snapshot)
-            return Response({"device_id": DEVICE, "action": queued_action[0], "result": "confirmed"})
-
-    def mod(**values):
-        result = ModuleType("stub")
-        result.__dict__.update(values)
-        return result
-
-    stubs = {
-        "homeassistant.core": mod(SupportsResponse=SimpleNamespace(ONLY="only")),
-        "homeassistant.exceptions": mod(HomeAssistantError=HAError),
-        "homeassistant.helpers": mod(config_validation=SimpleNamespace(string=str)),
-        "homeassistant.helpers.aiohttp_client": mod(async_get_clientsession=lambda hass: Session()),
-    }
-    namespace = {"__name__": "companion_under_test"}
-    source = Path(__file__).parents[1] / "custom_components/braumeister_menu/__init__.py"
-    with patch.dict("sys.modules", stubs):
-        exec(compile(source.read_text(encoding="utf-8"), str(source), "exec"), namespace)
-    hass = SimpleNamespace(
-        bus=SimpleNamespace(async_fire=lambda *args: events.append(args)),
-        auth=SimpleNamespace(async_get_user=AsyncMock(return_value=SimpleNamespace(is_admin=admin))),
-        services=SimpleNamespace(async_register=lambda domain, name, fn, **kw: handlers.update({name: (fn, kw["schema"])})),
-    )
-    await namespace["async_setup"](hass, {"braumeister_menu": {"device_id": DEVICE}})
-
-    async def call(service, action=None):
-        fn, schema = handlers[service]
-        return await fn(SimpleNamespace(data=schema({} if action is None else {"action": action}), context=SimpleNamespace(user_id="user")))
-
-    handlers["_events"] = events
-    return call, calls, handlers, HAError
+from bridge_stub import DEVICE, adapter, status
 
 
 async def test_recipe_snapshot_is_read_only():

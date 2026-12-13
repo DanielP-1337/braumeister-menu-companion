@@ -7,10 +7,13 @@ import importlib.util
 from itertools import count
 from pathlib import Path
 import sys
+import time
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+
+from bridge_stub import KEY, panel_request
 
 
 AUTOMATION_ID = "1000000000001"
@@ -107,8 +110,10 @@ class Rig:
             ),
         )
 
-    async def setup(self, automation_id=AUTOMATION_ID):
+    async def setup(self, automation_id=AUTOMATION_ID, *, panel_key=None):
         settings = {"device_id": "TEST"}
+        if panel_key is not None:
+            settings["crowpanel_key"] = panel_key
         if automation_id is not None:
             settings["switchbot_automation_id"] = automation_id
         config = self.module.CONFIG_SCHEMA({"braumeister_menu": settings})
@@ -140,9 +145,9 @@ class Rig:
         return self.fire("automation_triggered", {"entity_id": entity or self.entity},
                          context=context or Context(parent_id=key.id), origin=origin)
 
-    def set_screen(self, screen, *, flags="ph", age=0.5, indicator="000"):
+    def set_screen(self, screen, *, flags="ph", age=0.5, indicator="000", buttons="0"):
         fields = ["0"] * 16
-        fields[3], fields[14], fields[15] = screen, flags, indicator
+        fields[3], fields[13], fields[14], fields[15] = screen, buttons, flags, indicator
         self.snapshot = {"now": 200, "devices": [{"device_id": "TEST", "bm_stat_received": 200 - age,
                          "last_response_source": "local", "bm_stat": "FW;TEST;1;" + "X".join(fields)}]}
         self.step = SimpleNamespace(state="online", attributes={"display_state_code": screen, "display_editor_flags": indicator})
@@ -186,6 +191,11 @@ class Rig:
         fallback = f"{self.step.attributes['display_state_code']}:{self.step.attributes['display_editor_flags']}"
         return await handler(SimpleNamespace(service="guided_program_key", context=context or self.run(self.key(code)),
                              data=schema({"step_sensor": STEP, "expected_display": display or fallback})))
+
+    async def panel(self, screen, key=0, view="-"):
+        handler, schema = self.handlers["crowpanel_key"]
+        data = schema({"packet": panel_request(screen, key, view)})
+        return await handler(SimpleNamespace(service="crowpanel_key", context=Context(), data=data))
 
     @property
     def posted(self):
@@ -523,3 +533,65 @@ async def test_superseded_input_cannot_arm_or_send(remote):
     remote.clock+=1
     assert (await remote.guided())["result"] == "confirmation_required"
     assert remote.posted == []
+
+
+async def test_both_bindings_preserve_navigation_and_admin_checks(monkeypatch):
+    rig = await Rig(monkeypatch).setup(panel_key=KEY)
+    rig.set_screen("101", buttons="EMSR")
+    run = rig.run(rig.key())
+    view = await rig.panel("101:EMSR:ph:000")
+    assert view["mask"] == 15
+    with pytest.raises(HAError):
+        await rig.call(Context(user_id="normal"))
+    assert (await rig.call(run))["result"] == "confirmed"
+    rig.set_screen("2015", buttons="ADUS")
+    view = await rig.panel("2015:ADUS:ph:000")
+    assert (await rig.panel("2015:ADUS:ph:000", 1, view["view"]))["result"] == "confirmed"
+    assert rig.posted == ["open_recipe_selection", "cancel_recipe_selection"]
+
+
+async def test_panel_poll_preserves_switchbot_confirmation(monkeypatch):
+    rig = await Rig(monkeypatch).setup(panel_key=KEY)
+    rig.set_screen("2960", flags="pH", buttons="A00S")
+    assert (await rig.guided())["result"] == "confirmation_required"
+    assert (await rig.panel("2960:A00S:pH:000"))["result"] == "ready"
+    rig.clock += 1
+    assert (await rig.guided())["result"] == "confirmed"
+    assert rig.posted == ["start_boil"]
+
+
+async def test_switching_controllers_requires_new_confirmation(monkeypatch):
+    rig = await Rig(monkeypatch).setup(panel_key=KEY)
+    rig.set_screen("2960", flags="pH", buttons="A00S")
+    screen = "2960:A00S:pH:000"
+    timer = SimpleNamespace(time=time.time, monotonic=lambda: rig.clock)
+    monkeypatch.setattr(sys.modules[rig.module.__name__ + ".crowpanel"], "time", timer)
+    assert (await rig.guided())["result"] == "confirmation_required"
+    view = await rig.panel(screen)
+    prompt = await rig.panel(screen, 4, view["view"])
+    assert prompt["result"] == "confirm"
+    rig.clock += 1
+    assert (await rig.guided())["result"] == "confirmation_required"
+    assert (await rig.panel(screen, 8, prompt["view"]))["result"] == "state_changed"
+    assert rig.posted == []
+
+
+async def test_busy_panel_tap_is_consumed_without_queueing_a_second_command(monkeypatch):
+    rig = await Rig(monkeypatch).setup(panel_key=KEY)
+    rig.set_screen("101", buttons="EMSR")
+    screen = "101:EMSR:ph:000"
+    view = await rig.panel(screen)
+    handler, schema = rig.handlers["crowpanel_key"]
+    data = schema({"packet": panel_request(screen, 2, view["view"])})
+    tap = SimpleNamespace(service="crowpanel_key", context=Context(), data=data)
+    rig.status_gate = asyncio.Event()
+    first = asyncio.create_task(rig.call(rig.run(rig.key())))
+    await asyncio.sleep(0)
+    try:
+        assert await handler(tap) == {"result": "busy"}
+    finally:
+        rig.status_gate.set()
+        await first
+    with pytest.raises(HAError, match="Invalid or expired"):
+        await handler(tap)
+    assert rig.posted == ["open_recipe_selection"]

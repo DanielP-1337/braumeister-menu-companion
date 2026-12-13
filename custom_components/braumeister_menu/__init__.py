@@ -11,7 +11,10 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from .crowpanel import Panel
+
 DOMAIN = "braumeister_menu"
+PANEL_SERVICE = "crowpanel_key"
 BASE_URL = "http://127.0.0.1:8642/api/"
 SCREENS = {
     "open_settings": "101",
@@ -77,6 +80,7 @@ CONFIG_SCHEMA = vol.Schema(
         vol.Required(DOMAIN): {
             vol.Required("device_id"): cv.string,
             vol.Optional("switchbot_automation_id"): cv.string,
+            vol.Optional("crowpanel_key"): vol.All(cv.string, vol.Match(r"^[A-Za-z0-9+/]{43}=\Z")),
         }
     },
     extra=vol.ALLOW_EXTRA,
@@ -280,10 +284,26 @@ async def async_setup(hass, config):
                 raise HomeAssistantError(f"Bridge rejected the request (HTTP {response.status})")
             return await response.json()
 
-    async def navigate(call):
+    panel = None
+    if secret := config[DOMAIN].get("crowpanel_key"):
+        panel = Panel(secret, ACTUATOR_FLAGS, _guided_action, _program_rule)
+
+    async def panel_key(call):
+        # Authentication and replay checks precede any I/O. The service has no action or target field.
+        press = panel.verify(call.data["packet"])
+        if press is None:
+            raise HomeAssistantError("Invalid or expired panel request")
+        if lock.locked():
+            return {"result": "busy"}
+        return await navigate(call, panel_press=press)
+
+    async def navigate(call, *, panel_press=None):
         action = call.data.get("action")
         guided = consume_switchbot_key is not None and call.service == GUIDED_SERVICE
-        if guided:
+        if panel_press is not None:
+            if panel is None or call.service != PANEL_SERVICE:
+                raise HomeAssistantError("Unpaired panel")
+        elif guided:
             press = consume_switchbot_key(call)
             sensor = call.data["step_sensor"]
             expected = call.data["expected_display"]
@@ -300,7 +320,10 @@ async def async_setup(hass, config):
             user = await hass.auth.async_get_user(call.context.user_id) if call.context.user_id else None
             if user is None or not user.is_admin:
                 raise HomeAssistantError("An administrator must initiate menu navigation")
-        if not guided:
+        if panel_press is None and panel is not None:
+            panel.invalidate()
+        # A panel refresh must not cancel a SwitchBot double press. A tap does.
+        if not guided and (panel_press is None or panel_press.key != 0):
             confirmations.pending = None
         if lock.locked():
             raise HomeAssistantError("A menu action is already pending")
@@ -317,6 +340,12 @@ async def async_setup(hass, config):
                 age = status["now"] - device.get("bm_stat_received", 0)
                 if not 0 <= age < 5:
                     raise HomeAssistantError("The bridge has no fresh device status (less than 5 seconds old)")
+                if panel_press is not None:
+                    ack = device.get("last_response_source") in ("cloud", "local_control", "local")
+                    resolved = panel.resolve(panel_press, fields, recipe_picker(device), ack)
+                    if isinstance(resolved, dict):
+                        return resolved
+                    action = resolved
                 if guided:
                     if (len(fields) < 16 or f"{fields[3]}:{fields[15]}" != expected
                             or _display(hass.states.get(sensor)) != expected
@@ -392,6 +421,12 @@ async def async_setup(hass, config):
         except (ClientError, TimeoutError, ValueError, KeyError, TypeError) as err:
             raise HomeAssistantError("Could not read the recipe picker") from err
 
+    if panel is not None:
+        hass.services.async_register(
+            DOMAIN, PANEL_SERVICE, panel_key,
+            schema=vol.Schema({vol.Required("packet"): vol.All(cv.string, vol.Length(max=180))}),
+            supports_response=SupportsResponse.ONLY,
+        )
     hass.services.async_register(
         DOMAIN, "get_recipe_picker", get_recipe_picker,
         schema=vol.Schema({}), supports_response=SupportsResponse.ONLY,
